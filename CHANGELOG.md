@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-08
+
 ### Fixed
 - Translate Windows drive-letter local paths to relative `rsync` paths or working directories so POSIX `rsync` ports on Windows do not misinterpret `<drive>:` as a remote host (`#80`, `#81`).
 
@@ -81,7 +83,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Sequence-aware optimistic concurrency control loop on `git drev put` using `--force-with-lease`.
 - Project lifecycle hooks (`.git-drev-put-hook`, `.git-drev-info-hook`) with timeout enforcement (`GIT_DREV_HOOK_TIMEOUT`).
 
-[Unreleased]: https://github.com/bvarnai/git-drev/compare/v0.2.2...HEAD
+[Unreleased]: https://github.com/bvarnai/git-drev/compare/v0.2.3...HEAD
+[0.2.3]: https://github.com/bvarnai/git-drev/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/bvarnai/git-drev/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/bvarnai/git-drev/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/bvarnai/git-drev/compare/v0.1.0...v0.2.0
