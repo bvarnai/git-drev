@@ -73,7 +73,7 @@
     - Passing `-h` (`git drev -h` or `git drev <subcommand> -h`), `git drev help [<subcommand>]`, or invoking the binary directly (`git-drev --help` / `git-drev <subcommand> --help`) bypasses Git's man-page interceptor and prints the built-in CLI help directly to `stdout` with exit code `0`.
 
 ## 3. Standard Exit Code Matrix
-All subcommands map errors to standard exit codes using `errors.Is` against sentinel error categories defined in package `drev/internal/errcode`:
+All subcommands map errors to standard exit codes using `errors.Is` against sentinel error categories defined in package `github.com/bvarnai/git-drev/internal/errcode`:
 
 | Exit Code | Go Error Category | Semantic Meaning | Common Triggers |
 | :--- | :--- | :--- | :--- |
@@ -322,6 +322,7 @@ All subcommands map errors to standard exit codes using `errors.Is` against sent
       Sync(ctx context.Context, opts RsyncOptions) error
   }
   ```
+  - **Windows & colon-bearing `rsync` path contract:** `BuildRsyncCommand` translates Windows drive-qualified local paths (`<drive>:/...`) to `./<rel>` relative to `cwd` when inside `cwd` (or sets the `rsync` working directory `Dir` with `./` / `./<base>` otherwise) and prefixes relative paths containing `:` before `/` with `./` so POSIX `rsync` ports do not parse `<drive>:` or `:` as a remote host.
   ```go
   package storage
 

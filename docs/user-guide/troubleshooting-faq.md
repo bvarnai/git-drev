@@ -136,7 +136,7 @@ Yes. Every revision has a unique UUID. When you create a new branch with `git dr
 ### Does `git-drev` work on Windows?
 Yes. `git-drev` is supported on Windows:
 - Run within [Git Bash](https://gitforwindows.org/) with `rsync` installed via [Scoop](https://scoop.sh/) (`scoop install rsync`).
-- Terminal colors, hyperlinks, and dynamic path conversions (`/c/Users/...` to Windows paths) are handled natively.
+- Terminal colors, hyperlinks, and Windows drive-letter path translation for POSIX `rsync` (relative paths / working directories) are handled natively.
 
 ---
 

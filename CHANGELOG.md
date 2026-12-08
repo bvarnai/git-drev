@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Translate Windows drive-letter local paths to relative `rsync` paths or working directories so POSIX `rsync` ports on Windows do not misinterpret `<drive>:` as a remote host (`#80`, `#81`).
+
 ## [0.2.2] - 2026-11-19
 
 ### Changed
