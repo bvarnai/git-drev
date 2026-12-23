@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 var defaultFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
@@ -61,11 +62,14 @@ func (s *Spinner) run() {
 		frameIdx++
 		s.mu.Unlock()
 
+		maxCols := s.logger.Width() - 1
+		line := FormatSpinnerLine(Prefix, frame, msg, elapsed, s.logger.useColor, maxCols)
+
 		s.logger.mu.Lock()
-		if s.logger.useColor {
-			fmt.Fprintf(s.logger.stderr, "\r\x1b[K%s %s%s%s %s (%ds)", Prefix, ansiCyan, frame, ansiReset, msg, elapsed)
+		if line == "" {
+			fmt.Fprint(s.logger.stderr, "\r\x1b[K")
 		} else {
-			fmt.Fprintf(s.logger.stderr, "\r\x1b[K%s %s %s (%ds)", Prefix, frame, msg, elapsed)
+			fmt.Fprintf(s.logger.stderr, "\r\x1b[K%s", line)
 		}
 		s.logger.mu.Unlock()
 
@@ -109,4 +113,48 @@ func (s *Spinner) Stop() {
 	s.mu.Unlock()
 
 	<-s.doneCh
+}
+
+// FormatSpinnerLine formats a single spinner line truncated to fit within maxCols
+// visible columns (excluding zero-width ANSI SGR escape sequences).
+func FormatSpinnerLine(prefix, frame, msg string, elapsed int, useColor bool, maxCols int) string {
+	if maxCols <= 0 {
+		return ""
+	}
+
+	suffix := fmt.Sprintf(" (%ds)", elapsed)
+	prefixCols := utf8.RuneCountInString(prefix)
+	frameCols := utf8.RuneCountInString(frame)
+	suffixCols := utf8.RuneCountInString(suffix)
+	fixedWithMsg := prefixCols + 1 + frameCols + 1 + suffixCols
+	avail := maxCols - fixedWithMsg
+	msgRunes := []rune(msg)
+
+	renderFrame := func() string {
+		if useColor {
+			return ansiCyan + frame + ansiReset
+		}
+		return frame
+	}
+	renderWithMsg := func(m string) string {
+		return fmt.Sprintf("%s %s %s%s", prefix, renderFrame(), m, suffix)
+	}
+
+	if avail >= len(msgRunes) {
+		return renderWithMsg(msg)
+	}
+	if avail > 3 {
+		return renderWithMsg(string(msgRunes[:avail-3]) + "...")
+	}
+	if avail >= 1 {
+		return renderWithMsg(string(msgRunes[:avail]))
+	}
+
+	noMsgCols := prefixCols + 1 + frameCols + suffixCols
+	if noMsgCols <= maxCols {
+		return fmt.Sprintf("%s %s%s", prefix, renderFrame(), suffix)
+	}
+
+	plain := []rune(fmt.Sprintf("%s %s%s", prefix, frame, suffix))
+	return string(plain[:maxCols])
 }
