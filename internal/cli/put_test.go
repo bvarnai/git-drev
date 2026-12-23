@@ -428,6 +428,7 @@ func TestPutCommand_TTYBaselineSpinnerFormatsShortUUIDWithEllipsis(t *testing.T)
 		Stderr:      stderr,
 		IsTTY:       true,
 		NoColorFlag: true,
+		WidthFunc:   func() (int, bool) { return 120, true },
 	})
 
 	stor := &storage.MockManager{

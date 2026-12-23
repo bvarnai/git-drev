@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -35,6 +36,7 @@ type Options struct {
 	Quiet       bool
 	NoColorFlag bool
 	EnvLookup   func(key string) (string, bool)
+	WidthFunc   func() (int, bool)
 	IsTTY       bool
 }
 
@@ -51,6 +53,7 @@ type Logger struct {
 	useColor    bool
 	isTTY       bool
 	envLookup   func(key string) (string, bool)
+	widthFunc   func() (int, bool)
 }
 
 // New constructs a Logger from Options, evaluating color policy and emitting a
@@ -84,6 +87,7 @@ func New(opts Options) *Logger {
 		useColor:  useColor,
 		isTTY:     opts.IsTTY,
 		envLookup: envLookup,
+		widthFunc: opts.WidthFunc,
 	}
 
 	if invalidColorVal != "" {
@@ -321,15 +325,30 @@ func (l *Logger) Hyperlink(url, text string) string {
 	return fmt.Sprintf("\033]8;;%s\033\\%s\033]8;;\033\\", url, text)
 }
 
-// Width returns the detected terminal width in columns, defaulting to 80 if undetermined.
+// Width returns the detected terminal width in columns, querying the live TTY
+// on stderr when interactive, then falling back to $COLUMNS (> 20) and finally 80.
 func (l *Logger) Width() int {
+	if l.isTTY {
+		var (
+			w  int
+			ok bool
+		)
+		if l.widthFunc != nil {
+			w, ok = l.widthFunc()
+		} else {
+			w, ok = terminalWidth(l.stderr)
+		}
+		if ok && w > 0 {
+			return w
+		}
+	}
+
 	lookup := l.envLookup
 	if lookup == nil {
 		lookup = os.LookupEnv
 	}
 	if cols, ok := lookup("COLUMNS"); ok && cols != "" {
-		var c int
-		if _, err := fmt.Sscanf(cols, "%d", &c); err == nil && c > 20 {
+		if c, err := strconv.Atoi(strings.TrimSpace(cols)); err == nil && c > 20 {
 			return c
 		}
 	}

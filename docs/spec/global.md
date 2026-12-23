@@ -21,7 +21,8 @@
     - Error format: `[git-drev] Error: <message>` followed by optional `[git-drev] Hint: <actionable remediation>`.
   - **Terminal ergonomics & color handling:**
     - Clickable hyperlinks: Emits OSC 8 ANSI hyperlinks (`\033]8;;URL\033\TEXT\033]8;;\033\`) for web and CI URLs when color is enabled.
-    - Word wrapping: Terminal width is dynamically inspected via `$COLUMNS` (fallback 80 columns) for hanging indentation formatting.
+    - Terminal width detection: Queries live TTY width on `stderr` when interactive (`TIOCGWINSZ` on Unix, `GetConsoleScreenBufferInfo` on Windows via Go stdlib), falling back to `$COLUMNS` (when `> 20`) and then `80` columns for word wrapping and spinner layout.
+    - Single-line TTY spinners: Interactive `stderr` spinners re-evaluate terminal width on each tick and truncate rendered frames to at most `width - 1` visible columns (excluding zero-width ANSI SGR codes), preserving `[git-drev]`, the spinner glyph, and `(<elapsed>s)` so `\r\x1b[K` redraws never soft-wrap.
     - Color output is enabled by default only when the target stream (`stdout` or `stderr` evaluated independently via `os.File.Stat()` and `os.ModeCharDevice`) is an interactive TTY.
     - Color MUST be disabled if any of the following hold:
       1. `--no-color` flag is passed.

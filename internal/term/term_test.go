@@ -335,3 +335,76 @@ func TestLogger_VariadicAndStreams(t *testing.T) {
 		t.Errorf("term.ColorEnvVar = %q, want GIT_DREV_COLOR", term.ColorEnvVar)
 	}
 }
+
+func TestLoggerWidthPrecedence(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		opts term.Options
+		want int
+	}{
+		{
+			name: "live TTY width takes precedence over COLUMNS",
+			opts: term.Options{
+				IsTTY:     true,
+				WidthFunc: func() (int, bool) { return 112, true },
+				EnvLookup: mapEnv(map[string]string{"COLUMNS": "60"}),
+			},
+			want: 112,
+		},
+		{
+			name: "TTY falls back to COLUMNS when live probe fails",
+			opts: term.Options{
+				IsTTY:     true,
+				WidthFunc: func() (int, bool) { return 0, false },
+				EnvLookup: mapEnv(map[string]string{"COLUMNS": "60"}),
+			},
+			want: 60,
+		},
+		{
+			name: "non-TTY ignores WidthFunc and uses COLUMNS",
+			opts: term.Options{
+				IsTTY:     false,
+				WidthFunc: func() (int, bool) { return 112, true },
+				EnvLookup: mapEnv(map[string]string{"COLUMNS": "60"}),
+			},
+			want: 60,
+		},
+		{
+			name: "TTY with non-file stderr and no COLUMNS falls back to 80",
+			opts: term.Options{
+				Stderr:    &bytes.Buffer{},
+				IsTTY:     true,
+				EnvLookup: mapEnv(nil),
+			},
+			want: 80,
+		},
+		{
+			name: "invalid non-numeric COLUMNS falls back to 80",
+			opts: term.Options{
+				IsTTY:     false,
+				EnvLookup: mapEnv(map[string]string{"COLUMNS": "abc"}),
+			},
+			want: 80,
+		},
+		{
+			name: "COLUMNS <= 20 falls back to 80",
+			opts: term.Options{
+				IsTTY:     false,
+				EnvLookup: mapEnv(map[string]string{"COLUMNS": "10"}),
+			},
+			want: 80,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			logger := term.New(tc.opts)
+			if got := logger.Width(); got != tc.want {
+				t.Errorf("logger.Width() = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
