@@ -3,6 +3,7 @@ package git_test
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,6 +15,27 @@ import (
 	"github.com/bvarnai/git-drev/internal/git"
 	"github.com/bvarnai/git-drev/test/integration"
 )
+
+type stubRunner struct {
+	out string
+	err error
+}
+
+func (s *stubRunner) Run(ctx context.Context, dir string, args ...string) (string, error) {
+	return s.out, s.err
+}
+
+func (s *stubRunner) RunLines(ctx context.Context, dir string, args ...string) ([]string, error) {
+	return nil, s.err
+}
+
+func (s *stubRunner) RunWithEnv(ctx context.Context, dir string, extraEnv []string, args ...string) (string, error) {
+	return s.out, s.err
+}
+
+func (s *stubRunner) RunStream(ctx context.Context, dir string, stdout, stderr io.Writer, extraEnv []string, args ...string) error {
+	return s.err
+}
 
 func TestSanitizedEnv(t *testing.T) {
 	t.Parallel()
@@ -176,6 +198,18 @@ func TestInspectorAndOperationsIntegration(t *testing.T) {
 	}
 	if exists, err := insp.RemoteBranchExists(ctx, root, "nonexistent"); err != nil || exists {
 		t.Errorf("RemoteBranchExists(nonexistent) = (%v, %v), want (false, nil)", exists, err)
+	}
+
+	headSHA, err := insp.HeadHash(ctx, root)
+	if err != nil || len(headSHA) != 40 {
+		t.Fatalf("HeadHash() = (%q, %v)", headSHA, err)
+	}
+	remoteSHA, remoteExists, err := insp.RemoteBranchHash(ctx, root, "release/1.0")
+	if err != nil || !remoteExists || remoteSHA != headSHA {
+		t.Errorf("RemoteBranchHash(release/1.0) = (%q, %v, %v), want (%q, true, nil)", remoteSHA, remoteExists, err, headSHA)
+	}
+	if _, missingExists, err := insp.RemoteBranchHash(ctx, root, "nonexistent"); err != nil || missingExists {
+		t.Errorf("RemoteBranchHash(nonexistent) = (_, %v, %v), want (_, false, nil)", missingExists, err)
 	}
 
 	meta, err := insp.HeadCommitMeta(ctx, root)
@@ -342,5 +376,90 @@ func TestOperations_StageMetadata(t *testing.T) {
 	}
 	if !untrackedData {
 		t.Errorf("expected data/ to remain untracked, got lines: %v", statusLines)
+	}
+}
+
+func TestRemoteBranchHash(t *testing.T) {
+	t.Parallel()
+
+	sha1 := "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+	sha256 := strings.Repeat("abcdef01", 8)
+
+	tests := []struct {
+		name       string
+		branch     string
+		runner     *stubRunner
+		wantHash   string
+		wantExists bool
+		wantErr    error
+	}{
+		{
+			name:       "valid 40-char SHA1",
+			branch:     "main",
+			runner:     &stubRunner{out: strings.ToUpper(sha1) + "\trefs/heads/main\n"},
+			wantHash:   sha1,
+			wantExists: true,
+		},
+		{
+			name:       "valid 64-char SHA256",
+			branch:     "main",
+			runner:     &stubRunner{out: sha256 + "\trefs/heads/main\n"},
+			wantHash:   sha256,
+			wantExists: true,
+		},
+		{
+			name:   "multi-line output matches exact ref",
+			branch: "release",
+			runner: &stubRunner{out: strings.Join([]string{
+				"1111111111111111111111111111111111111111\trefs/heads/release/1.0",
+				sha1 + "\trefs/heads/release",
+			}, "\n")},
+			wantHash:   sha1,
+			wantExists: true,
+		},
+		{
+			name:       "exit code 2 returns absent without error",
+			branch:     "feature/new",
+			runner:     &stubRunner{err: &command.Error{ExitCode: 2, Category: errcode.ErrGitExec}},
+			wantExists: false,
+		},
+		{
+			name:    "exit code 128 returns ErrGitExec",
+			branch:  "main",
+			runner:  &stubRunner{err: &command.Error{ExitCode: 128, Category: errcode.ErrGitExec, Stderr: "fatal: repository not found"}},
+			wantErr: errcode.ErrGitExec,
+		},
+		{
+			name:    "interrupted error propagates",
+			branch:  "main",
+			runner:  &stubRunner{err: errcode.NewError(errcode.ErrInterrupted, "Operation interrupted")},
+			wantErr: errcode.ErrInterrupted,
+		},
+		{
+			name:    "malformed stdout returns ErrGitExec",
+			branch:  "main",
+			runner:  &stubRunner{out: "not-a-sha\trefs/heads/main\n"},
+			wantErr: errcode.ErrGitExec,
+		},
+	}
+
+	for _, tt := range tests {
+		tt := tt
+		t.Run(tt.name, func(t *testing.T) {
+			insp := git.NewInspector(tt.runner)
+			gotHash, gotExists, err := insp.RemoteBranchHash(context.Background(), "", tt.branch)
+			if tt.wantErr != nil {
+				if !errors.Is(err, tt.wantErr) {
+					t.Fatalf("RemoteBranchHash() err = %v, want %v", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("RemoteBranchHash() unexpected err = %v", err)
+			}
+			if gotHash != tt.wantHash || gotExists != tt.wantExists {
+				t.Errorf("RemoteBranchHash() = (%q, %v), want (%q, %v)", gotHash, gotExists, tt.wantHash, tt.wantExists)
+			}
+		})
 	}
 }

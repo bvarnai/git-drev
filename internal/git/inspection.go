@@ -212,6 +212,58 @@ func (i *Inspector) RemoteBranchExists(ctx context.Context, dir, branch string) 
 	return false, errcode.WrapError(errcode.ErrGitExec, runErr, "Remote listing failed (git ls-remote --exit-code --heads origin %s)", ref)
 }
 
+// RemoteBranchHash queries origin over the network via `git ls-remote --exit-code --heads origin refs/heads/<branch>`
+// and returns the remote branch commit SHA when present.
+// Exit code 2 returns ("", false, nil); network/Git errors return ErrGitExec/ErrInterrupted/ErrTransport.
+func (i *Inspector) RemoteBranchHash(ctx context.Context, dir, branch string) (hash string, exists bool, err error) {
+	ref := "refs/heads/" + branch
+	out, runErr := i.runner.Run(ctx, dir, "ls-remote", "--exit-code", "--heads", "origin", ref)
+	if runErr != nil {
+		if errors.Is(runErr, errcode.ErrInterrupted) || errors.Is(runErr, errcode.ErrTransport) {
+			return "", false, runErr
+		}
+		if code, ok := command.ExitCodeOf(runErr); ok && code == 2 {
+			return "", false, nil
+		}
+		return "", false, errcode.WrapError(errcode.ErrGitExec, runErr, "Remote listing failed (git ls-remote --exit-code --heads origin %s)", ref)
+	}
+
+	hash, ok := ParseRemoteBranchHashOutput(out, ref)
+	if !ok {
+		return "", false, errcode.NewError(errcode.ErrGitExec, "Unable to parse remote commit hash for 'origin/%s'", branch)
+	}
+	return hash, true, nil
+}
+
+// ParseRemoteBranchHashOutput extracts the commit SHA matching ref from `git ls-remote` stdout.
+func ParseRemoteBranchHashOutput(raw, ref string) (string, bool) {
+	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
+	for _, line := range strings.Split(normalized, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) != 2 || fields[1] != ref {
+			continue
+		}
+		sha := strings.ToLower(fields[0])
+		if isHexCommitHash(sha) {
+			return sha, true
+		}
+	}
+	return "", false
+}
+
+func isHexCommitHash(s string) bool {
+	if len(s) != 40 && len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
 // BranchUpstream returns the short upstream tracking branch (e.g., "origin/main") for `refs/heads/<branch>`.
 func (i *Inspector) BranchUpstream(ctx context.Context, dir, branch string) (string, error) {
 	out, runErr := i.runner.Run(ctx, dir, "for-each-ref", "--format=%(upstream:short)", "refs/heads/"+branch)

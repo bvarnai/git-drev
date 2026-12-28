@@ -13,6 +13,7 @@ import (
 	"github.com/bvarnai/git-drev/internal/domain"
 	"github.com/bvarnai/git-drev/internal/errcode"
 	"github.com/bvarnai/git-drev/internal/git"
+	"github.com/bvarnai/git-drev/internal/state"
 	"github.com/bvarnai/git-drev/internal/storage"
 	"github.com/bvarnai/git-drev/internal/term"
 	"github.com/spf13/cobra"
@@ -69,15 +70,18 @@ func RunGet(
 	}
 
 	// 1. Resolve local target directory
+	workdirPath := filepath.Clean(filepath.Join(repoRoot, cfg.WorkDir))
 	targetDir := opts.TargetDir
 	if targetDir == "" {
-		targetDir = filepath.Join(repoRoot, cfg.WorkDir)
+		targetDir = workdirPath
 	} else {
 		if !filepath.IsAbs(targetDir) {
 			callerDir := filepath.Join(repoRoot, prefix)
-			targetDir = filepath.Clean(filepath.Join(callerDir, targetDir))
+			targetDir = filepath.Join(callerDir, targetDir)
 		}
+		targetDir = filepath.Clean(targetDir)
 	}
+	isDefaultWorkdir := targetDir == workdirPath
 
 	// 2. Handle --latest if requested
 	var updatedBranch string
@@ -170,7 +174,23 @@ func RunGet(
 		return nil, errcode.WrapError(errcode.ErrRuntime, statErr, "Failed to access target directory '%s'", targetDir)
 	}
 
-	// 6. Download payload via rsync
+	// 6. Mark workdir download incomplete before transfer when targeting configured workdir
+	var gitDir string
+	if isDefaultWorkdir {
+		gitDir, err = insp.GitDir(ctx, repoRoot)
+		if err != nil {
+			return nil, err
+		}
+		if err := state.Save(gitDir, state.State{
+			WorkDir:  cfg.WorkDir,
+			UUID:     uuid,
+			Complete: false,
+		}); err != nil {
+			return nil, err
+		}
+	}
+
+	// 7. Download payload via rsync
 	shortUUID := formatShortUUID(uuid)
 	var getSpinner *term.Spinner
 	if !opts.Verbose && !opts.Stats && logger != nil {
@@ -200,6 +220,15 @@ func RunGet(
 	}
 	if getSpinner != nil {
 		getSpinner.Stop()
+	}
+	if isDefaultWorkdir {
+		if err := state.Save(gitDir, state.State{
+			WorkDir:  cfg.WorkDir,
+			UUID:     uuid,
+			Complete: true,
+		}); err != nil {
+			return nil, err
+		}
 	}
 	if logger != nil {
 		logger.Infof("Downloaded directory revision '%s' from host '%s'", shortUUID, cfg.Remote.Host)
