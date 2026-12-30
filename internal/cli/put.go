@@ -2,11 +2,13 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/bvarnai/git-drev/internal/checks"
@@ -15,6 +17,7 @@ import (
 	"github.com/bvarnai/git-drev/internal/errcode"
 	"github.com/bvarnai/git-drev/internal/git"
 	"github.com/bvarnai/git-drev/internal/hook"
+	"github.com/bvarnai/git-drev/internal/state"
 	"github.com/bvarnai/git-drev/internal/storage"
 	"github.com/bvarnai/git-drev/internal/term"
 	"github.com/bvarnai/git-drev/internal/version"
@@ -39,6 +42,7 @@ type PutOptions struct {
 	SourceDir       string
 	Sequence        string
 	NoSequenceCheck bool
+	Force           bool
 	Stats           bool
 	Verbose         bool
 	Quiet           bool
@@ -101,15 +105,18 @@ func RunPut(
 	}
 
 	// 3. Resolve and validate source directory
+	workdirPath := filepath.Clean(filepath.Join(repoRoot, cfg.WorkDir))
 	sourceDir := opts.SourceDir
 	if sourceDir == "" {
-		sourceDir = filepath.Join(repoRoot, cfg.WorkDir)
+		sourceDir = workdirPath
 	} else {
 		if !filepath.IsAbs(sourceDir) {
 			callerDir := filepath.Join(repoRoot, prefix)
-			sourceDir = filepath.Clean(filepath.Join(callerDir, sourceDir))
+			sourceDir = filepath.Join(callerDir, sourceDir)
 		}
+		sourceDir = filepath.Clean(sourceDir)
 	}
+	isDefaultWorkdir := sourceDir == workdirPath
 
 	fi, statErr := os.Stat(sourceDir)
 	if statErr != nil || !fi.IsDir() {
@@ -117,11 +124,72 @@ func RunPut(
 	}
 
 	// 4. Validate or default sequence format
-	if opts.Sequence == "" {
+	explicitSequence := opts.Sequence != ""
+	if !explicitSequence {
 		opts.Sequence = strconv.FormatInt(time.Now().Unix(), 10)
 	} else {
 		if _, err := strconv.ParseUint(opts.Sequence, 10, 64); err != nil {
 			return nil, errcode.NewError(errcode.ErrUsage, "Invalid sequence %q: must be a non-negative integer", opts.Sequence)
+		}
+	}
+
+	// 4a. Inspect HEAD metadata and resolve <git-dir> when operating on configured workdir
+	lastMeta, headErr := insp.HeadCommitMeta(ctx, repoRoot)
+	if headErr != nil && (errors.Is(headErr, errcode.ErrInterrupted) || errors.Is(headErr, errcode.ErrTransport)) {
+		return nil, headErr
+	}
+
+	var gitDir string
+	if isDefaultWorkdir {
+		gitDir, err = insp.GitDir(ctx, repoRoot)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	// 4b. Preflight Guard 1: verify local workdir matches HEAD's revision when state.json exists (interactive mode)
+	if isDefaultWorkdir && !opts.Force && !explicitSequence && headErr == nil && domain.IsValidUUID(lastMeta.UUID) && !lastMeta.IsZeroUUID() {
+		st, loadErr := state.Load(gitDir)
+		if loadErr != nil {
+			if errors.Is(loadErr, state.ErrNotFound) {
+				if logger != nil {
+					logger.Debugf("No local workdir revision state found at '%s'; skipping workdir guard", state.Path(gitDir))
+				}
+			} else {
+				return nil, errcode.WrapError(errcode.ErrGitState, loadErr, "Local workdir '%s' revision state is corrupted or unreadable", cfg.WorkDir).
+					WithHint(`Run "git-drev get" to refresh workdir, or pass "--force" to upload anyway.`)
+			}
+		} else {
+			if state.NormalizeWorkDir(st.WorkDir) != state.NormalizeWorkDir(cfg.WorkDir) {
+				return nil, errcode.NewError(errcode.ErrGitState, "Local workdir '%s' has not been downloaded for HEAD revision '%s'", cfg.WorkDir, formatShortUUID(lastMeta.UUID)).
+					WithHint(`Run "git-drev get" to download HEAD first, or pass "--force" to upload anyway.`)
+			}
+			if !st.Complete {
+				return nil, errcode.NewError(errcode.ErrGitState, "Local workdir '%s' has an incomplete download for revision '%s'", cfg.WorkDir, formatShortUUID(st.UUID)).
+					WithHint(`Run "git-drev get" to finish downloading, or pass "--force" to upload anyway.`)
+			}
+			if !strings.EqualFold(st.UUID, lastMeta.UUID) {
+				return nil, errcode.NewError(errcode.ErrGitState, "Local workdir '%s' is based on revision '%s', but HEAD is '%s'", cfg.WorkDir, formatShortUUID(st.UUID), formatShortUUID(lastMeta.UUID)).
+					WithHint(`Run "git-drev get" to download HEAD first, or pass "--force" to upload anyway.`)
+			}
+		}
+	}
+
+	// 4c. Preflight Guard 2: verify origin/<branch> has not moved ahead of local HEAD (interactive mode)
+	if !opts.Force && !explicitSequence {
+		remoteHash, remoteExists, remoteErr := insp.RemoteBranchHash(ctx, repoRoot, branch)
+		if remoteErr != nil {
+			return nil, remoteErr
+		}
+		if remoteExists {
+			headHash, hashErr := insp.HeadHash(ctx, repoRoot)
+			if hashErr != nil {
+				return nil, hashErr
+			}
+			if !strings.EqualFold(remoteHash, headHash) {
+				return nil, errcode.NewError(errcode.ErrGitState, "Remote branch 'origin/%s' has moved ahead of local HEAD", branch).
+					WithHint(`Run "git-drev get --latest" to update to origin/%s, or pass "--force" to upload anyway.`, branch)
+			}
 		}
 	}
 
@@ -132,8 +200,7 @@ func RunPut(
 	}
 
 	// 6. Attempt server-side baseline clone
-	if lastMeta, headErr := insp.HeadCommitMeta(ctx, repoRoot); headErr == nil &&
-		domain.IsValidUUID(lastMeta.UUID) && lastMeta.UUID != domain.ZeroUUID {
+	if headErr == nil && domain.IsValidUUID(lastMeta.UUID) && lastMeta.UUID != domain.ZeroUUID {
 
 		shortPrev := formatShortUUID(lastMeta.UUID)
 		var cloneSpinner *term.Spinner
@@ -290,6 +357,15 @@ func RunPut(
 		if pushErr == nil {
 			// Succeeded! Disarm cleanup
 			stagedRemote = false
+			if isDefaultWorkdir {
+				if saveErr := state.Save(gitDir, state.State{
+					WorkDir:  cfg.WorkDir,
+					UUID:     newUUID,
+					Complete: true,
+				}); saveErr != nil {
+					return nil, saveErr
+				}
+			}
 			if logger != nil {
 				logger.Infof("Pushed revision metadata to 'origin/%s'", branch)
 				logger.Info(timer.String())
@@ -368,6 +444,7 @@ func RunPut(
 func (a *App) newPutCmd() *cobra.Command {
 	var sequence string
 	var noSequenceCheck bool
+	var force bool
 	var stats bool
 
 	cmd := &cobra.Command{
@@ -391,6 +468,7 @@ and publishes the commit to origin with optimistic concurrency control.`,
 				SourceDir:       source,
 				Sequence:        sequence,
 				NoSequenceCheck: noSequenceCheck,
+				Force:           force,
 				Stats:           stats,
 				Verbose:         a.Opts.Verbose,
 				Quiet:           a.Opts.Quiet,
@@ -415,6 +493,7 @@ and publishes the commit to origin with optimistic concurrency control.`,
 
 	cmd.Flags().StringVarP(&sequence, "sequence", "s", "", "Sequence number to associate with the revision")
 	cmd.Flags().BoolVar(&noSequenceCheck, "no-sequence-check", false, "Bypass sequence comparison when resolving concurrent pushes")
+	cmd.Flags().BoolVarP(&force, "force", "f", false, "Bypass stale workdir and remote-ahead preflight checks")
 	cmd.Flags().BoolVar(&stats, "stats", false, "Print verbose rsync transfer statistics")
 
 	return cmd

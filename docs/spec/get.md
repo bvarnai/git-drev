@@ -43,13 +43,15 @@
    - If missing on remote host, log `[git-drev] Error: Unable to find revision '<uuid>' on remote host` with hint and fail with Exit Code `6`.
 6. **Local Target Directory Preparation:**
    - Inspect local destination path. If missing, create directory via `os.MkdirAll(path, 0755)`. (Probe before creation prevents orphaned empty directories).
-7. **Rsync Transfer Execution:**
+7. **Workdir State Marking & Rsync Transfer Execution:**
+   - When the resolved destination equals the configured repository `workdir` (`<repo-root>/<workdir>`), resolve `<git-dir>` via `git rev-parse --git-dir` and atomically write `<git-dir>/drev/state.json` with `complete: false` and the target `<uuid>` before starting `rsync`. Explicit custom `<target_directory>` paths leave `state.json` untouched.
    - Log `[git-drev] Downloading directory revision '<short-uuid>...' from host '<host>'` (where `<short-uuid>` is the 13-character two-segment UUID prefix, e.g. `df195066-4b75`).
    - Synchronize remote payload to local target directory:
      ```bash
      rsync -a --delete-during [user-flags] -e "ssh -T" <host>:<remote.path>/<uuid>/ <target_directory>/
      ```
    - Extraneous local files in `<target_directory>` not present in the remote snapshot are deleted.
+   - When downloading into the configured `workdir`, atomically update `<git-dir>/drev/state.json` to `complete: true` with `<uuid>` after `rsync` succeeds.
    - On completion, log `[git-drev] Downloaded directory revision '<short-uuid>...' from host '<host>'`.
 8. **Completion:**
    - Log elapsed time summary (`[git-drev] Took X min Y sec`) to `stderr` and exit cleanly with Exit Code `0`.
@@ -73,6 +75,7 @@
 
 ## 5. Edge Cases & Behavioral Notes
 - **Pre-Creation Probe Safety:** Probing remote directory existence over SSH before invoking `MkdirAll` guarantees that expired or purged revisions do not pollute the local filesystem with empty directories.
-- **Incremental Resumption:** In-flight `rsync` transfers interrupted by `SIGINT` leave completed files intact in `<target_directory>`. Re-running `git-drev get` uses `rsync` delta-transfer to resume download without re-transmitting unmodified files.
+- **Incremental Resumption:** In-flight `rsync` transfers interrupted by `SIGINT` leave completed files intact in `<target_directory>`. When downloading into the configured `workdir`, `<git-dir>/drev/state.json` remains `complete: false` so subsequent `git-drev put` refuses to upload partial data until a clean `git-drev get` completes (which resumes delta-transfer without re-transmitting unmodified files) or `--force` is passed.
+- **Worktree and Submodule Isolation:** Resolving `<git-dir>` via `git rev-parse --git-dir` ensures each linked worktree and submodule maintains its own independent `drev/state.json`.
 - **Trailing Slash Semantics:** Both remote source and local target paths include trailing slashes (`/`), ensuring directory contents are synchronized rather than nesting the UUID directory inside the target directory.
 - **Windows & Colon-Bearing Local Paths:** Before invoking `rsync`, Windows drive-qualified target paths (`<drive>:/...`) are translated to `./<rel>/` relative to the current working directory when inside it, or executed with `rsync`'s working directory set to the target directory (`./`) otherwise; relative paths containing `:` before `/` are prefixed with `./` so POSIX `rsync` ports do not treat the prefix as a remote host.

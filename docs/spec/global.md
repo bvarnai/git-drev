@@ -154,6 +154,10 @@ All subcommands map errors to standard exit codes using `errors.Is` against sent
     - Hook execution contract: `git-drev` supports both standalone executable files (`#!<interpreter>` with `0755` mode) and shell scripts defining `put_hook` / `info_hook` functions (executed via `bash -c 'source "$1"; if declare -F <hook_fn> >/dev/null; then <hook_fn>; fi' -- <hook-path>`).
   - **Remote Storage Layout:**
     - Remote revisions are stored on `<remote.host>` as flat subdirectories under `<remote.path>/<uuid>/` with mode `0755` (preserving uploaded payload permissions via `rsync -a`).
+  - **Local workdir revision state:**
+    - Downloads and uploads targeting the configured repository `workdir` persist state inside the resolved Git directory (`git rev-parse --git-dir`) at `<git-dir>/drev/state.json` (never inside `workdir` and never tracked by Git, isolating linked worktrees and submodules).
+    - Schema: `{"version":1,"workdir":"<normalized-workdir>","uuid":"<rfc4122-uuid>","complete":true|false,"updated_at":"<rfc3339>"}`
+    - Writes are performed atomically via a temporary file in `<git-dir>/drev/` followed by `os.Rename`.
 - **Target Go package layout:**
   ```text
   git-drev/
@@ -189,6 +193,7 @@ All subcommands map errors to standard exit codes using `errors.Is` against sent
   │   │   ├── inspection.go        # Read-only plumbing queries (refs, log, rev-parse)
   │   │   └── operations.go        # Mutating Git operations (fetch, checkout, commit, push)
   │   ├── hook/                    # Hook runner for .git-drev-put-hook and .git-drev-info-hook
+  │   ├── state/                   # Local workdir sync state persistence (<git-dir>/drev/state.json)
   │   ├── storage/                 # Remote revision storage manager (Manager, Client, usage discovery)
   │   ├── suggest/                 # Fuzzy branch and command typo suggestion engine
   │   ├── term/                    # Structured stderr logger, TTY & NO_COLOR detection, timer
@@ -200,6 +205,7 @@ All subcommands map errors to standard exit codes using `errors.Is` against sent
   ```
   - **Package dependency boundaries:**
     - `internal/domain`, `internal/errcode`, and `internal/term` depend only on the Go standard library.
+    - `internal/state` depends only on the Go standard library and `internal/errcode`.
     - `internal/config`, `internal/git`, `internal/transport`, `internal/storage`, and `internal/hook` depend on `internal/domain`, `internal/errcode`, and `internal/term`, never on `internal/cli`.
     - `internal/cli` wires flags and invokes domain/runner interfaces, enabling 100% unit testability with mock runners.
 - **Shared Go interfaces & structs:**

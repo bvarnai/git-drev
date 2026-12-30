@@ -12,6 +12,7 @@ import (
 	"github.com/bvarnai/git-drev/internal/command"
 	"github.com/bvarnai/git-drev/internal/errcode"
 	"github.com/bvarnai/git-drev/internal/git"
+	"github.com/bvarnai/git-drev/internal/state"
 	"github.com/bvarnai/git-drev/internal/storage"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -31,6 +32,9 @@ remote:
 	require.NoError(t, os.WriteFile(configPath, []byte(cfgContent), 0o644))
 
 	validUUID := "550e8400-e29b-41d4-a716-446655440000"
+	gitDirSuccess := filepath.Join(t.TempDir(), ".git")
+	gitDirVerbose := filepath.Join(t.TempDir(), ".git")
+	gitDirLatest := filepath.Join(t.TempDir(), ".git")
 
 	tests := []struct {
 		name          string
@@ -89,6 +93,7 @@ remote:
 			mockGit: map[string]mockGitResponse{
 				"rev-parse --is-inside-work-tree --show-toplevel --show-prefix": {out: "true\n" + tempDir + "\n"},
 				"log -n 1 --format=%s HEAD --":                                  {out: `{"uuid":"` + validUUID + `","seq":"10"}`},
+				"rev-parse --git-dir":                                           {out: gitDirSuccess},
 			},
 			mockStorage: &storage.MockManager{
 				HasRevisionFn: func(ctx context.Context, host, basePath, uuid string) (bool, error) {
@@ -118,6 +123,7 @@ remote:
 			mockGit: map[string]mockGitResponse{
 				"rev-parse --is-inside-work-tree --show-toplevel --show-prefix": {out: "true\n" + tempDir + "\n"},
 				"log -n 1 --format=%s HEAD --":                                  {out: `{"uuid":"` + validUUID + `","seq":"10"}`},
+				"rev-parse --git-dir":                                           {out: gitDirVerbose},
 			},
 			mockStorage: &storage.MockManager{
 				HasRevisionFn: func(ctx context.Context, host, basePath, uuid string) (bool, error) {
@@ -141,6 +147,7 @@ remote:
 				"show-ref --verify --quiet refs/remotes/origin/main":            {out: ""},
 				"reset --hard refs/remotes/origin/main --":                      {out: "HEAD is now at 1234567"},
 				"log -n 1 --format=%s HEAD --":                                  {out: `{"uuid":"` + validUUID + `","seq":"10"}`},
+				"rev-parse --git-dir":                                           {out: gitDirLatest},
 			},
 			mockStorage: &storage.MockManager{
 				HasRevisionFn: func(ctx context.Context, host, basePath, uuid string) (bool, error) {
@@ -195,4 +202,148 @@ remote:
 			}
 		})
 	}
+}
+
+func TestGetCommand_StateLifecycle(t *testing.T) {
+	t.Parallel()
+
+	validUUID := "550e8400-e29b-41d4-a716-446655440000"
+
+	setupRepo := func(t *testing.T) (string, string) {
+		t.Helper()
+		repoRoot := t.TempDir()
+		gitDir := filepath.Join(repoRoot, ".git")
+		require.NoError(t, os.MkdirAll(gitDir, 0o755))
+		cfgContent := `
+workdir: data
+remote:
+  host: backup.example.com
+  path: /storage/myrepo
+`
+		require.NoError(t, os.WriteFile(filepath.Join(repoRoot, ".git-drev.yaml"), []byte(cfgContent), 0o644))
+		return repoRoot, gitDir
+	}
+
+	t.Run("writes incomplete before download and synced after download", func(t *testing.T) {
+		repoRoot, gitDir := setupRepo(t)
+		var stdout, stderr bytes.Buffer
+		gitRunner := &mockGitRunner{
+			responses: map[string]mockGitResponse{
+				"rev-parse --is-inside-work-tree --show-toplevel --show-prefix": {out: "true\n" + repoRoot + "\n"},
+				"log -n 1 --format=%s HEAD --":                                  {out: `{"uuid":"` + validUUID + `","seq":"10"}`},
+				"rev-parse --git-dir":                                           {out: ".git"},
+			},
+		}
+		var completeDuringDownload bool
+		app := cli.NewApp(&stdout, &stderr, gitRunner)
+		app.WorkingDir = repoRoot
+		app.Storage = &storage.MockManager{
+			HasRevisionFn: func(ctx context.Context, host, basePath, uuid string) (bool, error) {
+				return true, nil
+			},
+			DownloadFn: func(ctx context.Context, req storage.TransferRequest) error {
+				st, err := state.Load(gitDir)
+				require.NoError(t, err)
+				completeDuringDownload = st.Complete
+				assert.Equal(t, validUUID, st.UUID)
+				assert.Equal(t, "data", st.WorkDir)
+				return nil
+			},
+		}
+		app.RootCmd.SetArgs([]string{"get"})
+
+		require.NoError(t, app.Execute(context.Background()))
+		assert.False(t, completeDuringDownload)
+
+		st, err := state.Load(gitDir)
+		require.NoError(t, err)
+		assert.True(t, st.Complete)
+		assert.Equal(t, validUUID, st.UUID)
+		assert.Equal(t, "data", st.WorkDir)
+	})
+
+	t.Run("failed download leaves state as incomplete", func(t *testing.T) {
+		repoRoot, gitDir := setupRepo(t)
+		var stdout, stderr bytes.Buffer
+		gitRunner := &mockGitRunner{
+			responses: map[string]mockGitResponse{
+				"rev-parse --is-inside-work-tree --show-toplevel --show-prefix": {out: "true\n" + repoRoot + "\n"},
+				"log -n 1 --format=%s HEAD --":                                  {out: `{"uuid":"` + validUUID + `","seq":"10"}`},
+				"rev-parse --git-dir":                                           {out: ".git"},
+			},
+		}
+		app := cli.NewApp(&stdout, &stderr, gitRunner)
+		app.WorkingDir = repoRoot
+		app.Storage = &storage.MockManager{
+			HasRevisionFn: func(ctx context.Context, host, basePath, uuid string) (bool, error) {
+				return true, nil
+			},
+			DownloadFn: func(ctx context.Context, req storage.TransferRequest) error {
+				return errcode.NewError(errcode.ErrTransport, "rsync aborted")
+			},
+		}
+		app.RootCmd.SetArgs([]string{"get"})
+
+		err := app.Execute(context.Background())
+		require.Error(t, err)
+		assert.ErrorIs(t, err, errcode.ErrTransport)
+
+		st, loadErr := state.Load(gitDir)
+		require.NoError(t, loadErr)
+		assert.False(t, st.Complete)
+		assert.Equal(t, validUUID, st.UUID)
+	})
+
+	t.Run("custom target directory does not create or modify state", func(t *testing.T) {
+		repoRoot, gitDir := setupRepo(t)
+		customDir := filepath.Join(repoRoot, "custom-out")
+		var stdout, stderr bytes.Buffer
+		gitRunner := &mockGitRunner{
+			responses: map[string]mockGitResponse{
+				"rev-parse --is-inside-work-tree --show-toplevel --show-prefix": {out: "true\n" + repoRoot + "\n"},
+				"log -n 1 --format=%s HEAD --":                                  {out: `{"uuid":"` + validUUID + `","seq":"10"}`},
+			},
+		}
+		app := cli.NewApp(&stdout, &stderr, gitRunner)
+		app.WorkingDir = repoRoot
+		app.Storage = &storage.MockManager{
+			HasRevisionFn: func(ctx context.Context, host, basePath, uuid string) (bool, error) {
+				return true, nil
+			},
+		}
+		app.RootCmd.SetArgs([]string{"get", customDir})
+
+		require.NoError(t, app.Execute(context.Background()))
+		_, err := state.Load(gitDir)
+		assert.ErrorIs(t, err, state.ErrNotFound)
+	})
+
+	t.Run("explicit relative path resolving to configured workdir via GIT_PREFIX updates state", func(t *testing.T) {
+		repoRoot, gitDir := setupRepo(t)
+		subDir := filepath.Join(repoRoot, "sub")
+		require.NoError(t, os.MkdirAll(subDir, 0o755))
+
+		var stdout, stderr bytes.Buffer
+		gitRunner := &mockGitRunner{
+			responses: map[string]mockGitResponse{
+				"rev-parse --is-inside-work-tree --show-toplevel --show-prefix": {out: "true\n" + repoRoot + "\nsub/\n"},
+				"log -n 1 --format=%s HEAD --":                                  {out: `{"uuid":"` + validUUID + `","seq":"10"}`},
+				"rev-parse --git-dir":                                           {out: ".git"},
+			},
+		}
+		app := cli.NewApp(&stdout, &stderr, gitRunner)
+		app.WorkingDir = subDir
+		app.Storage = &storage.MockManager{
+			HasRevisionFn: func(ctx context.Context, host, basePath, uuid string) (bool, error) {
+				return true, nil
+			},
+		}
+		app.RootCmd.SetArgs([]string{"get", "../data/"})
+
+		require.NoError(t, app.Execute(context.Background()))
+		st, err := state.Load(gitDir)
+		require.NoError(t, err)
+		assert.True(t, st.Complete)
+		assert.Equal(t, validUUID, st.UUID)
+	})
 }

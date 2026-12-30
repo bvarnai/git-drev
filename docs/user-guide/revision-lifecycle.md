@@ -61,11 +61,16 @@ git drev put
 
 # Or pass an explicit monotonic CI build number
 git drev put -s "${BUILD_NUMBER}"
+
+# Bypass stale-workdir or remote-ahead preflight guards intentionally
+git drev put --force
 ```
 
 ### The 5-stage publishing flow
 
-1. **Preflight assertions:** Verifies that `HEAD` is attached to a valid branch, no `.git/index.lock` exists, and `remote.host` / `remote.path` are configured.
+1. **Preflight assertions and drift guards:** Verifies that `HEAD` is attached to a valid branch, no `.git/index.lock` exists, and `remote.host` / `remote.path` are configured. Unless `--force` (`-f`) or `-s`/`--sequence` is passed:
+   - When uploading from the configured `workdir`, checks `<git-dir>/drev/state.json` if present to ensure `workdir` holds a complete download matching `HEAD`'s revision UUID (preventing stale files left over from `select` or `update` from overwriting a newer branch tip). Missing `state.json` (e.g., fresh producer clones), unborn branches, `ZeroUUID` markers, `-s`/`--sequence` CI builds, and explicit custom `<source_directory>` paths bypass this check.
+   - Checks `origin/<branch>` via `git ls-remote` to fail fast if a collaborator pushed a newer revision since your last update.
 2. **Server-side hardlink clone:**
    - If a parent revision UUID exists on the branch (from a previous revision commit or a non-zero marker commit), `git-drev` executes `cp -al -- <parent_uuid> <new_uuid>` directly on the remote server.
    - If the branch starts from `ZeroUUID` (`00000000-0000-0000-0000-000000000000`) or the parent revision has been purged on the server, `git-drev` gracefully falls back to a full upload.
@@ -77,9 +82,9 @@ git drev put -s "${BUILD_NUMBER}"
    - If `.git-drev-put-hook` exists in the repository root, it runs with `GIT_DREV_*` environment variables injected (see [Chapter 4](hooks-and-ci.md)).
 5. **Transactional commit & push:**
    - Stages any metadata files modified in the repository root (`git add --all`) and records the revision commit in Git.
-   - Pushes to `origin` using `--force-with-lease`.
+   - Pushes to `origin` using `--force-with-lease` and (when uploading from the configured `workdir`) updates `<git-dir>/drev/state.json` to the new revision UUID.
    - **Sequence-aware stale-push resolution:** If another builder pushed concurrently:
-     - If the remote commit has a strictly newer sequence (`remoteSeq > localSeq`) and `--no-sequence-check` is not set, `git-drev` drops the older local commit and hard-resets to `origin/<branch>`.
+     - If the remote commit has a strictly newer sequence (`remoteSeq > localSeq`) and `--no-sequence-check` is not set, `git-drev` drops the older local commit, hard-resets to `origin/<branch>`, and leaves `<git-dir>/drev/state.json` unchanged.
      - Otherwise, `git-drev` rebases with `--strategy-option=theirs` onto `origin/<branch>` and retries the push (up to 5 attempts).
 
 ---
@@ -127,6 +132,8 @@ git drev get --latest
 # Download into a custom directory
 git drev get ./custom-output
 ```
+
+When downloading into the configured `workdir`, `git-drev` records `complete: false` before `rsync` starts and marks `<git-dir>/drev/state.json` as `complete: true` upon completion so `git drev put` can verify your local directory matches `HEAD`. Custom target directories leave `state.json` untouched.
 
 ---
 

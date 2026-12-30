@@ -79,6 +79,7 @@ Downloads the revision directory snapshot corresponding to the current Git `HEAD
   - `-l`, `--latest`: Fetch and hard-reset the active local branch to `origin/<branch>` before downloading the revision payload.
   - `--stats`: Append `--stats` to `rsync` to print transfer statistics.
 - **Preconditions:** `HEAD` commit must carry valid `git-drev` revision metadata (not `ZeroUUID` or a branch creation marker).
+- **Workdir state tracking:** When downloading into the configured repository `workdir`, records `complete: false` before `rsync` and updates `<git-dir>/drev/state.json` to `complete: true` on completion. Explicit custom `<target_directory>` paths leave `state.json` untouched.
 
 ---
 
@@ -107,19 +108,22 @@ Outputs the short name of the current local Git branch (or `No branch (detached 
 ### `git drev put [flags] [<source_directory>]`
 Uploads the local `workdir` (or `<source_directory>`) to the remote storage server using hardlink baseline cloning (`cp -al --`) and `rsync`, executes `.git-drev-put-hook` if present, and publishes a metadata commit to `origin`.
 
-- **Usage:** `git drev put [-s|--sequence <uint64>] [--no-sequence-check] [--stats] [<source_directory>]`
+- **Usage:** `git drev put [-s|--sequence <uint64>] [--no-sequence-check] [-f|--force] [--stats] [<source_directory>]`
 - **Arguments:** Optional `0..1` positional argument `<source_directory>` (resolved relative to the caller's working directory; defaults to `<repo-root>/<workdir>`).
 - **Flags:**
   - `-s`, `--sequence <uint64>`: Explicit monotonically increasing sequence number (`uint64` decimal string) stored in commit JSON (`{"uuid":"...","seq":"..."}`). Defaults to current Unix epoch seconds if omitted.
   - `--no-sequence-check`: Bypass sequence comparison when resolving concurrent stale pushes, forcing a rebase onto `origin/<branch>`.
+  - `-f`, `--force`: Bypass local workdir base-revision and remote-ahead preflight checks.
   - `--stats`: Append `--stats` to `rsync` to print transfer statistics.
 - **Behavior:**
   - Validates attached branch and index lock cleanliness.
+  - Guards against stale uploads before touching remote storage in interactive mode (when neither `--force` nor `-s`/`--sequence` is passed): if `<git-dir>/drev/state.json` exists and uploading from the configured `workdir`, verifies it records a complete download matching `HEAD`'s non-zero revision UUID (missing `state.json` is allowed for fresh producer clones); also verifies `origin/<branch>` has not moved ahead of local `HEAD`.
   - Clones parent baseline via `cp -al --` on the remote host.
   - Uploads modified files via `rsync` (rejecting `--inplace`, `--append`, and `--append-verify` to protect hardlinked baselines).
   - Executes `.git-drev-put-hook` if present.
   - Stages repository root metadata (`git add --all`), commits JSON subject, and pushes to `origin` with `--force-with-lease`.
-  - On concurrent push conflict (up to 5 attempts): drops older build via hard reset if `remoteSeq > localSeq`, or rebases with `--strategy-option=theirs`.
+  - Updates `<git-dir>/drev/state.json` to the newly published UUID on success when uploading from the configured `workdir`.
+  - On concurrent push conflict (up to 5 attempts): drops older build via hard reset if `remoteSeq > localSeq` (leaving `state.json` unchanged), or rebases with `--strategy-option=theirs`.
 
 ---
 
